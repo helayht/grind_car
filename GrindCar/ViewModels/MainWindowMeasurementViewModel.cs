@@ -18,7 +18,7 @@ namespace GrindCar.ViewModels;
 /// <summary>
 /// 主窗口测量参数区域 ViewModel。
 /// </summary>
-public class MainWindowMeasurementViewModel : INotifyPropertyChanged, IDisposable
+public partial class MainWindowMeasurementViewModel : INotifyPropertyChanged, IDisposable
 {
     private const string CarSpeedParameterName = MotorParameterDefinitions.CarMeasurementSpeedName;
     private const string ProfileCountParameterName = "单次测量总条数";
@@ -320,7 +320,9 @@ public class MainWindowMeasurementViewModel : INotifyPropertyChanged, IDisposabl
     }
 
 
-    public async Task<MeasurementGrindingWorkflowResult> StartMeasurementMotionAsync()
+    public Task<MeasurementGrindingWorkflowResult> StartMeasurementMotionAsync() => CaptureProfilesAsync(false);
+
+    private async Task<MeasurementGrindingWorkflowResult> CaptureProfilesAsync(bool postGrindingInspection)
     {
         Activity.Begin();
         long profileRun = Profile.Begin(SelectedProfileType);
@@ -339,16 +341,18 @@ public class MainWindowMeasurementViewModel : INotifyPropertyChanged, IDisposabl
                     _plcIpAddress,
                     _plcPort,
                     progress,
-                    () => NotifyMeasurementEnded(uiContext),
+                    postGrindingInspection ? null : () => NotifyMeasurementEnded(uiContext),
                     stageProgress: new UiProgress<MeasurementWorkflowStage>(_uiContext, stage =>
                     {
                         Activity.SetStage(stage);
                         Profile.SetStage(profileRun, stage);
                     }),
-                    profileProgress: Profile.CreateProgress(profileRun)).ConfigureAwait(true);
+                    profileProgress: Profile.CreateProgress(profileRun),
+                    postGrindingInspection: postGrindingInspection).ConfigureAwait(true);
 
-            StatusMessage =
-                $"测量流程完成：累计 {result.SampleCount.ToString(CultureInfo.CurrentCulture)} 次测量，已生成 {result.Results.Count.ToString(CultureInfo.CurrentCulture)} 个角度的打磨深度。";
+            StatusMessage = postGrindingInspection
+                ? $"复测采集完成，共 {result.SampleCount} 组。"
+                : $"测量流程完成：累计 {result.SampleCount.ToString(CultureInfo.CurrentCulture)} 次测量，已生成 {result.Results.Count.ToString(CultureInfo.CurrentCulture)} 个角度的打磨深度。";
             Profile.End(profileRun, failed: false);
             return result;
         }

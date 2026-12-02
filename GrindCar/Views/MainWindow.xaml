@@ -237,6 +237,12 @@
                                 <TextBlock Text="打磨参数设置" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
+                        <Button Tag="Inspection" Click="Navigate_Click" Style="{StaticResource SidebarButtonStyle}" AutomationProperties.Name="磨后复测评价" IsEnabled="{Binding ElementName=MainWindowRoot, Path=Measurement.CanOperate}">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Style="{StaticResource SidebarIconStyle}" Data="M3,3 L3,21 22,21 M6,15 L10,11 14,14 21,6"/>
+                                <TextBlock Text="磨后复测评价" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
                     </StackPanel>
                 </ScrollViewer>
             </Border>

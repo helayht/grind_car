@@ -199,18 +199,59 @@ public class DashboardProfileTests
         }
     }
 
+    [Fact]
+    public async Task InspectAfterGrindingAsync_UsesUnroundedMinimumAndTies_ClearsScoreOnFailure()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "inspection-score-" + Guid.NewGuid());
+        try
+        {
+            var workflow = new WorkflowStub(false);
+            using var connection = new SharedPlcConnectionService("127.0.0.1", 502, 1);
+            using var vm = new MainWindowMeasurementViewModel(workflow, connection, "127.0.0.1", 502,
+                new PointCloudCaptureSettingsStore(Path.Combine(directory, "capture.json")),
+                new MeasurementPositionSettingsStore(Path.Combine(directory, "positions.json")))
+            { CarSpeedText = "6", ProfileCountText = "100", InspectionToleranceText = "1" };
+
+            MeasurementRepresentativeProfile Profile(int index, double deviation) => new(index, new[]
+            {
+                new RailProfilePoint(-1, RailSurfaceService.RailSurfaceFun(-1) + deviation),
+                new RailProfilePoint(1, RailSurfaceService.RailSurfaceFun(1) + deviation)
+            });
+            workflow.Result = new MeasurementGrindingWorkflowResult(3, Array.Empty<MeasurementGrindingTimesResult>(),
+                null, new[] { Profile(1, 0.99), Profile(2, 1), Profile(3, 1) });
+            await vm.InspectAfterGrindingAsync();
+            Assert.Equal(3, vm.InspectionResults.Count);
+            Assert.DoesNotContain("/ 10", vm.InspectionSummary);
+            Assert.Equal(8, vm.InspectionResults[1].Score);
+            Assert.Contains("最低分：第 2、3 组", vm.InspectionSummary);
+
+            workflow.Result = new MeasurementGrindingWorkflowResult(0, Array.Empty<MeasurementGrindingTimesResult>());
+            await vm.InspectAfterGrindingAsync();
+            Assert.Empty(vm.InspectionResults);
+            Assert.StartsWith("无法评价", vm.InspectionSummary);
+            Assert.DoesNotContain("/ 10", vm.InspectionSummary);
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+        }
+    }
+
     private sealed class WorkflowStub : IMeasurementParameterService
     {
         private readonly bool _fail;
+        public MeasurementGrindingWorkflowResult Result { get; set; } =
+            new(1, Array.Empty<MeasurementGrindingTimesResult>());
         public WorkflowStub(bool fail) => _fail = fail;
         public Task<MeasurementGrindingWorkflowResult> RunMeasurementWorkflowAsync(string ipAddress, int port,
             IProgress<string>? progress = null, Action? measurementEnded = null, CancellationToken cancellationToken = default,
-            IProgress<MeasurementWorkflowStage>? stageProgress = null, IProgress<MeasurementRepresentativeProfile>? profileProgress = null)
+            IProgress<MeasurementWorkflowStage>? stageProgress = null, IProgress<MeasurementRepresentativeProfile>? profileProgress = null,
+            bool postGrindingInspection = false)
         {
             stageProgress?.Report(MeasurementWorkflowStage.Capturing);
             profileProgress?.Report(Group(1));
             return _fail ? Task.FromException<MeasurementGrindingWorkflowResult>(new InvalidOperationException("模拟采集失败"))
-                : Task.FromResult(new MeasurementGrindingWorkflowResult(1, Array.Empty<MeasurementGrindingTimesResult>()));
+                : Task.FromResult(Result);
         }
         public Task WriteMeasurementParametersAsync(string ipAddress, int port, MeasurementParameters parameters) => throw new NotSupportedException();
         public Task WriteMeasurementRangeAsync(string ipAddress, int port, double startPosition, double endPosition) => throw new NotSupportedException();

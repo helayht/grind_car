@@ -251,9 +251,9 @@ public partial class GrindingWindowTests
     {
         var host = (ContentControl)dashboard.FindName("PageHost");
         var navigation = (StackPanel)dashboard.FindName("NavigationButtons");
-        Assert.Equal(7, navigation.Children.Count);
+        Assert.Equal(8, navigation.Children.Count);
         int windowCount = application.Windows.Count;
-        foreach (MainPage page in new[] { MainPage.Validation, MainPage.Registration, MainPage.Motor, MainPage.Grinding })
+        foreach (MainPage page in new[] { MainPage.Validation, MainPage.Registration, MainPage.Motor, MainPage.Grinding, MainPage.Inspection })
         {
             Await(dashboard.NavigateAsync(page));
             Assert.Equal(page, dashboard.CurrentPage);

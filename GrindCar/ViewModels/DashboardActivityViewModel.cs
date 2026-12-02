@@ -99,7 +99,7 @@ public sealed class DashboardActivityViewModel : INotifyPropertyChanged
         {
             MeasurementWorkflowStage.Positioning => "等待采集触发",
             MeasurementWorkflowStage.Capturing => "正在采集点云数据",
-            MeasurementWorkflowStage.Calculating => "正在计算打磨深度",
+            MeasurementWorkflowStage.Calculating => "正在汇总测量结果",
             MeasurementWorkflowStage.Confirming => "等待查看廓形并确认打磨深度",
             MeasurementWorkflowStage.Writing => "正在写入打磨次数",
             _ => "正在准备测量"
@@ -108,6 +108,7 @@ public sealed class DashboardActivityViewModel : INotifyPropertyChanged
     }
 
     public void Complete() => Finish(WorkflowStepState.Completed, "打磨次数写入完成");
+    public void CompleteInspection() => Finish(WorkflowStepState.Completed, "磨后廓形评价完成");
     public void Cancel() => Finish(WorkflowStepState.Canceled, "已取消写入 PLC");
     public void Fail() => Finish(WorkflowStepState.Failed, "流程异常，请查看运行消息");
 

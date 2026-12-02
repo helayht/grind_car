@@ -13,13 +13,15 @@ public enum MainPage
     Validation,
     Registration,
     Motor,
-    Grinding
+    Grinding,
+    Inspection
 }
 
 public partial class MainWindow
 {
     private MotorDebugView? _motorView;
     private GrindingParametersView? _grindingView;
+    private GrindingInspectionView? _inspectionView;
     private PointCloudGrindDepthDebugView? _validationView;
     private readonly Dictionary<RailProfileType, ProfileRegistrationView> _registrationViews = new();
     private bool _navigating;
@@ -87,6 +89,8 @@ public partial class MainWindow
                 return _motorView ??= new MotorDebugView(_plcConnection);
             case MainPage.Grinding:
                 return _grindingView ??= new GrindingParametersView(_grindingViewModel);
+            case MainPage.Inspection:
+                return _inspectionView ??= new GrindingInspectionView(Measurement);
             case MainPage.Validation:
                 if (_validationView == null)
                 {

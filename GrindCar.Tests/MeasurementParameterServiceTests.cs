@@ -8,6 +8,7 @@ using GrindCar.Models.Measurement;
 using GrindCar.Models.Rail;
 using GrindCar.Services;
 using GrindCar.Services.Measurement;
+using GrindCar.Services.Rail;
 using GrindCar.Services.Rail.Core;
 using Xunit;
 
@@ -371,6 +372,63 @@ public class MeasurementParameterServiceTests
         Assert.Null(result.MaximumDropProfile);
     }
 
+    [Theory]
+    [InlineData(-0.25, false, 0)]
+    [InlineData(-0.5, false, 2)]
+    [InlineData(0.5, false, 2)]
+    [InlineData(0, true, 0)]
+    public async Task RunMeasurementWorkflowAsync_PostGrindingInspection_EvaluatesFreshPairedProfiles(
+        double deviation, bool missingRight, int expectedOutside)
+    {
+        var plc = new FakePlcClient(new[] { false, false, false, true }, new[] { true, false, true });
+        var devices = new[]
+        {
+            new ConfiguredPointCloudDevice("L", PointCloudDeviceSide.Left),
+            new ConfiguredPointCloudDevice("R", PointCloudDeviceSide.Right)
+        };
+        var service = new MeasurementParameterService((_, _) => plc, () => devices,
+            () => new PointCloudCaptureSettings(1, 10),
+            (device, _, _) => device.Side == PointCloudDeviceSide.Right && missingRight
+                ? Array.Empty<RailProfilePoint>()
+                : new[] { new RailProfilePoint(0, RailSurfaceService.RailSurfaceFun(0) + deviation),
+                    new RailProfilePoint(1, RailSurfaceService.RailSurfaceFun(1)), new RailProfilePoint(90, 0) },
+            (_, _) => throw new InvalidOperationException("复测不应计算计划打磨深度"));
+
+        Task<MeasurementGrindingWorkflowResult> capture = service.RunMeasurementWorkflowAsync("localhost", 502, postGrindingInspection: true);
+        if (missingRight)
+        {
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => capture);
+            Assert.Contains("有效点不足", error.Message);
+        }
+        else
+        {
+            MeasurementGrindingWorkflowResult result = await capture;
+            Assert.Empty(result.Results);
+            GrindingQualityResult row = GrindingQualityService.Evaluate(Assert.Single(result.RepresentativeProfiles), 0.25);
+            Assert.Equal(4, row.ValidCount);
+            Assert.Equal(6, row.TotalCount);
+            Assert.Equal(deviation, row.WorstDeviation, 8);
+            Assert.Equal(expectedOutside, row.OutsideCount);
+            Assert.Equal(expectedOutside == 0 ? "合格" : "超差", row.Verdict);
+        }
+        Assert.Empty(plc.WrittenInt32Values);
+        Assert.Equal(3, plc.WrittenCoilValues.Count);
+    }
+
+    [Fact]
+    public async Task RunMeasurementWorkflowAsync_InspectionWhileGrinding_PreventsMeasurementStart()
+    {
+        var plc = new FakePlcClient { GrindingRunning = true };
+        var service = new MeasurementParameterService((_, _) => plc,
+            () => new[] { new ConfiguredPointCloudDevice("L", PointCloudDeviceSide.Left),
+                new ConfiguredPointCloudDevice("R", PointCloudDeviceSide.Right) },
+            () => new PointCloudCaptureSettings(1, 10));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RunMeasurementWorkflowAsync("localhost", 502, postGrindingInspection: true));
+        Assert.Empty(plc.WrittenCoilValues);
+    }
+
     [Fact]
     public void MeasurementWorkflowAddresses_UseUpdatedM60M61M62Mapping()
     {
@@ -398,6 +456,7 @@ public class MeasurementParameterServiceTests
         public bool IsConnected => ConnectCalled;
 
         public bool ConnectCalled { get; private set; }
+        public bool GrindingRunning { get; init; }
 
         public bool DisconnectCalled { get; private set; }
 
@@ -423,6 +482,8 @@ public class MeasurementParameterServiceTests
 
         public bool ReadSingleCoil(ushort coilAddress)
         {
+            if (coilAddress == MotorParameterDefinitions.GrindingRunningAddress) return GrindingRunning;
+            if (coilAddress == MotorParameterDefinitions.MeasurementRunningAddress) return false;
             if (coilAddress == MotorParameterDefinitions.MeasurementPositionCompletedAddress)
             {
                 return _positionCompletedValues.Count > 0 && _positionCompletedValues.Dequeue();

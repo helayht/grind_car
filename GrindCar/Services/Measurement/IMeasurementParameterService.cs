@@ -29,5 +29,6 @@ public interface IMeasurementParameterService
         Action? measurementEnded = null,
         CancellationToken cancellationToken = default,
         IProgress<MeasurementWorkflowStage>? stageProgress = null,
-        IProgress<MeasurementRepresentativeProfile>? profileProgress = null);
+        IProgress<MeasurementRepresentativeProfile>? profileProgress = null,
+        bool postGrindingInspection = false);
 }
