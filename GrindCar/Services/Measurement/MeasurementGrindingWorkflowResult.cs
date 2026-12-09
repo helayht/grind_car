@@ -32,6 +32,8 @@ public sealed record MeasurementGrindingWorkflowResult
 
     public int SampleCount { get; }
 
+    public int SkippedSampleCount { get; init; }
+
     public IReadOnlyList<MeasurementRepresentativeProfile> RepresentativeProfiles { get; }
 
     public IReadOnlyList<MeasurementGrindingTimesResult> Results { get; }

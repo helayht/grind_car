@@ -200,7 +200,7 @@ public class DashboardProfileTests
     }
 
     [Fact]
-    public async Task InspectAfterGrindingAsync_UsesUnroundedMinimumAndTies_ClearsScoreOnFailure()
+    public async Task InspectAfterGrindingAsync_UsesUnroundedMinimumAndTies_ClearsScoreWhenNoProfiles()
     {
         string directory = Path.Combine(Path.GetTempPath(), "inspection-score-" + Guid.NewGuid());
         try
@@ -228,7 +228,7 @@ public class DashboardProfileTests
             workflow.Result = new MeasurementGrindingWorkflowResult(0, Array.Empty<MeasurementGrindingTimesResult>());
             await vm.InspectAfterGrindingAsync();
             Assert.Empty(vm.InspectionResults);
-            Assert.StartsWith("无法评价", vm.InspectionSummary);
+            Assert.Contains("无可评价的完整廓形", vm.InspectionSummary);
             Assert.DoesNotContain("/ 10", vm.InspectionSummary);
         }
         finally

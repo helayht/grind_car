@@ -108,6 +108,7 @@ public sealed class DashboardActivityViewModel : INotifyPropertyChanged
     }
 
     public void Complete() => Finish(WorkflowStepState.Completed, "打磨次数写入完成");
+    public void CompleteMeasurement(string description) => Finish(WorkflowStepState.Completed, description);
     public void CompleteInspection() => Finish(WorkflowStepState.Completed, "磨后廓形评价完成");
     public void Cancel() => Finish(WorkflowStepState.Canceled, "已取消写入 PLC");
     public void Fail() => Finish(WorkflowStepState.Failed, "流程异常，请查看运行消息");

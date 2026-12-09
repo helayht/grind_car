@@ -25,7 +25,7 @@ public partial class MeasurementParameterService : IMeasurementParameterService
     private readonly Func<string, int, IPlcClient> _plcClientFactory;
     private readonly Func<IReadOnlyList<ConfiguredPointCloudDevice>> _configuredDeviceProvider;
     private readonly Func<PointCloudCaptureSettings> _captureSettingsProvider;
-    private readonly Func<ConfiguredPointCloudDevice, PointCloudCaptureSettings, MeasurementPointCloudArchiveContext?, PointCloudMedianSectionCaptureResult> _deviceAnalysisCapture;
+    private readonly Func<ConfiguredPointCloudDevice, PointCloudCaptureSettings, MeasurementPointCloudArchiveContext?, PointCloudMedianSectionCaptureResult>? _deviceAnalysisCapture;
     private readonly Func<IReadOnlyList<int>, IReadOnlyList<RailProfilePoint>, GrindDepthCalculationResult> _grindDepthCalculator;
     private readonly Func<IReadOnlyList<int>, MaximumDropProfileResult, IReadOnlyList<GrindDepthResult>> _defectGrindDepthCalculator;
 
@@ -61,11 +61,6 @@ public partial class MeasurementParameterService : IMeasurementParameterService
                     new MedianSectionExtractionResult(0.0, points));
             };
         }
-        else
-        {
-            _deviceAnalysisCapture = RepresentativeSectionCaptureService.CaptureDeviceAnalysis;
-        }
-
         _grindDepthCalculator = grindDepthCalculator ?? RailSurfaceService.CalculateGrindDepths;
         _defectGrindDepthCalculator = defectGrindDepthCalculator ?? RailSurfaceService.CalculateDefectGrindDepths;
     }
@@ -212,7 +207,8 @@ public partial class MeasurementParameterService : IMeasurementParameterService
         MaximumDropProfileResult? maximumLeftDropProfile = null;
         MaximumDropProfileResult? maximumRightDropProfile = null;
         int nextDeviceIndex = 0;
-        string? inspectionDataError = null;
+        bool skipCurrentSample = false;
+        int skippedSampleCount = 0;
 
         using IPlcClient plcClient = _plcClientFactory(ipAddress, port);
         await plcClient.ConnectAsync().ConfigureAwait(false);
@@ -227,77 +223,113 @@ public partial class MeasurementParameterService : IMeasurementParameterService
         Report(progress, "已连接 PLC，准备启动测量运行。");
         await plcClient.WriteSingleCoilAsync(MotorParameterDefinitions.MeasurementMotionStartAddress, true)
             .ConfigureAwait(false);
-        Report(progress, "已写入测量运行启动信号，开始等待触发。");
+        Report(progress, "已写入测量运行启动信号，等待 PLC 确认运行（M65=1）。");
         stageProgress?.Report(MeasurementWorkflowStage.Positioning);
 
+        while (!plcClient.ReadSingleCoil(MotorParameterDefinitions.MeasurementRunningAddress))
+        {
+            await Task.Delay(DefaultPollIntervalMs, cancellationToken).ConfigureAwait(false);
+        }
+
+        Report(progress, "PLC 已确认运行（M65=1），等待首台廓形仪触发（M60 上升沿）。");
         int sampleCount = 0;
-        bool lastCaptureTrigger = false;
+        bool waitingForProfileReset = false;
 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            bool positionCompleted = plcClient.ReadSingleCoil(MotorParameterDefinitions.MeasurementPositionCompletedAddress);
-            if (positionCompleted)
+            if (!plcClient.ReadSingleCoil(MotorParameterDefinitions.MeasurementRunningAddress))
             {
                 measurementEnded?.Invoke();
-                Report(progress, postGrindingInspection ? "磨后复测结束，正在汇总廓形。" : "检测到测量定位完成信号，开始汇总打磨深度。");
+                Report(progress, postGrindingInspection ? "PLC 测量运行结束（M65=0），正在汇总复测廓形。" : "PLC 测量运行结束（M65=0），开始汇总打磨深度。");
                 stageProgress?.Report(MeasurementWorkflowStage.Calculating);
                 break;
             }
 
             bool captureTrigger = plcClient.ReadSingleCoil(MotorParameterDefinitions.MeasurementProfileCaptureStartAddress);
-            if (!captureTrigger || lastCaptureTrigger)
+            if (waitingForProfileReset || !captureTrigger)
             {
-                lastCaptureTrigger = captureTrigger;
+                if (waitingForProfileReset && !captureTrigger &&
+                    !plcClient.ReadSingleCoil(MotorParameterDefinitions.MeasurementPositionCompletedAddress))
+                {
+                    waitingForProfileReset = false;
+                }
+
                 await Task.Delay(DefaultPollIntervalMs, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
-            lastCaptureTrigger = captureTrigger;
             ConfiguredPointCloudDevice device = configuredDevices[nextDeviceIndex];
             stageProgress?.Report(MeasurementWorkflowStage.Capturing);
             Report(
                 progress,
-                $"检测到当前廓形测量启动上升沿，正在采集第 {nextDeviceIndex + 1} 台廓形仪 ({device.Side})。");
+                $"检测到 M60 上升沿，正在采集第 {nextDeviceIndex + 1} 台廓形仪 ({device.Side})，等待 M61=1 结束本台测量。");
 
+            int sampleIndex = sampleCount + skippedSampleCount + 1;
             var archiveContext = new MeasurementPointCloudArchiveContext(
-                sampleCount + 1,
+                sampleIndex,
                 nextDeviceIndex + 1,
                 device.SerialNumber,
                 device.Side,
                 progress);
-            PointCloudMedianSectionCaptureResult deviceAnalysis = _deviceAnalysisCapture(
-                device,
-                captureSettings,
-                archiveContext);
-            IReadOnlyList<RailProfilePoint> devicePoints = deviceAnalysis.ExtractionResult.ProfilePoints;
-            if (postGrindingInspection && !GrindingQualityService.HasProfileSpan(devicePoints))
-                inspectionDataError ??= $"第 {sampleCount + 1} 组 {device.Side} 廓形仪在标准轨定义域内的有效点不足。";
-            if (devicePoints.Count > 0)
+            bool currentProfileEnded = false;
+            bool ReadCurrentProfileEnd()
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                currentProfileEnded = plcClient.ReadSingleCoil(MotorParameterDefinitions.MeasurementPositionCompletedAddress);
+                return currentProfileEnded;
+            }
+
+            try
+            {
+                PointCloudMedianSectionCaptureResult deviceAnalysis = await Task.Run(
+                    () => _deviceAnalysisCapture != null
+                        ? _deviceAnalysisCapture(device, captureSettings, archiveContext)
+                        : PointCloudMedianSectionCaptureService.CaptureMeasurementProfile(
+                            device.SerialNumber, device.Side, captureSettings, archiveContext, ReadCurrentProfileEnd,
+                            DefaultPollIntervalMs),
+                    cancellationToken).ConfigureAwait(false);
+                IReadOnlyList<RailProfilePoint> devicePoints = deviceAnalysis.ExtractionResult.ProfilePoints;
+                if (devicePoints.Count == 0 ||
+                    (postGrindingInspection && !GrindingQualityService.HasProfileSpan(devicePoints)))
+                {
+                    throw new RepresentativeProfileExtractionException("代表截面的有效点不足。");
+                }
+
                 pendingRepresentativePoints.AddRange(devicePoints);
+                if (!postGrindingInspection && deviceAnalysis.MaximumDropProfile != null)
+                {
+                    if (device.Side == PointCloudDeviceSide.Left)
+                    {
+                        pendingLeftDropProfile = MaximumDropProfileService.SelectDeeper(
+                            pendingLeftDropProfile,
+                            deviceAnalysis.MaximumDropProfile);
+                    }
+                    else
+                    {
+                        pendingRightDropProfile = MaximumDropProfileService.SelectDeeper(
+                            pendingRightDropProfile,
+                            deviceAnalysis.MaximumDropProfile);
+                    }
+                }
             }
-
-            if (!postGrindingInspection && deviceAnalysis.MaximumDropProfile != null)
+            catch (RepresentativeProfileExtractionException ex)
             {
-                if (device.Side == PointCloudDeviceSide.Left)
-                {
-                    pendingLeftDropProfile = MaximumDropProfileService.SelectDeeper(
-                        pendingLeftDropProfile,
-                        deviceAnalysis.MaximumDropProfile);
-                }
-                else
-                {
-                    pendingRightDropProfile = MaximumDropProfileService.SelectDeeper(
-                        pendingRightDropProfile,
-                        deviceAnalysis.MaximumDropProfile);
-                }
+                skipCurrentSample = true;
+                Report(progress, $"提示：第 {sampleIndex} 组 {device.Side} 廓形仪（{device.SerialNumber}）：{ex.Message} 本组将跳过，继续测量。");
             }
 
+            while (!currentProfileEnded && !ReadCurrentProfileEnd())
+            {
+                await Task.Delay(DefaultPollIntervalMs, cancellationToken).ConfigureAwait(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
             await plcClient.WriteSingleCoilAsync(MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress, true)
                 .ConfigureAwait(false);
-            Report(progress, $"第 {nextDeviceIndex + 1} 台廓形仪测量完成，已写入当前段廓形测量完成信号。");
+            Report(progress, $"第 {nextDeviceIndex + 1} 台廓形仪已收到结束信号（M61=1），完成处理并写入 M62=1。");
+            waitingForProfileReset = true;
 
             nextDeviceIndex++;
             if (nextDeviceIndex < configuredDevices.Count)
@@ -305,84 +337,104 @@ public partial class MeasurementParameterService : IMeasurementParameterService
                 continue;
             }
 
-            if (!postGrindingInspection && pendingRepresentativePoints.Count == 0)
+            if (!postGrindingInspection && !skipCurrentSample)
             {
-                throw new InvalidOperationException("本组测量未能从两台廓形仪提取到有效的代表截面点。");
-            }
-
-            if (!postGrindingInspection)
-            {
-                Report(progress, $"两台廓形仪测量完成，正在计算第 {sampleCount + 1} 组打磨深度。");
+                Report(progress, $"两台廓形仪测量完成，正在计算第 {sampleIndex} 组打磨深度。");
                 stageProgress?.Report(MeasurementWorkflowStage.Calculating);
-                GrindDepthCalculationResult calculationResult =
-                    _grindDepthCalculator(angles, pendingRepresentativePoints);
-                AccumulateSingleMeasurement(depthAccumulatorMap, calculationResult.Results);
-            }
-            if (pendingLeftDropProfile != null)
-            {
-                maximumLeftDropProfile = MaximumDropProfileService.SelectDeeper(
-                    maximumLeftDropProfile,
-                    pendingLeftDropProfile);
+                GrindDepthCalculationResult? calculationResult = null;
+                try
+                {
+                    calculationResult = _grindDepthCalculator(angles, pendingRepresentativePoints);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    skipCurrentSample = true;
+                    Report(progress, $"提示：第 {sampleIndex} 组打磨深度无法计算：{ex.Message} 已跳过本组，继续测量。");
+                }
+
+                if (calculationResult != null)
+                {
+                    AccumulateSingleMeasurement(depthAccumulatorMap, calculationResult.Results);
+                }
             }
 
-            if (pendingRightDropProfile != null)
+            if (skipCurrentSample)
             {
-                maximumRightDropProfile = MaximumDropProfileService.SelectDeeper(
-                    maximumRightDropProfile,
-                    pendingRightDropProfile);
+                skippedSampleCount++;
+            }
+            else
+            {
+                if (pendingLeftDropProfile != null)
+                {
+                    maximumLeftDropProfile = MaximumDropProfileService.SelectDeeper(
+                        maximumLeftDropProfile,
+                        pendingLeftDropProfile);
+                }
+
+                if (pendingRightDropProfile != null)
+                {
+                    maximumRightDropProfile = MaximumDropProfileService.SelectDeeper(
+                        maximumRightDropProfile,
+                        pendingRightDropProfile);
+                }
+
+                sampleCount++;
+                var profile = new MeasurementRepresentativeProfile(sampleIndex, pendingRepresentativePoints);
+                representativeProfiles.Add(profile);
+                try { profileProgress?.Report(profile); }
+                catch (Exception ex) { Report(progress, $"首页廓形通知失败：{ex.Message}"); }
+                Report(progress, $"第 {sampleIndex} 组测量完成。");
             }
 
-            sampleCount++;
-            var profile = new MeasurementRepresentativeProfile(sampleCount, pendingRepresentativePoints);
-            representativeProfiles.Add(profile);
-            try { profileProgress?.Report(profile); }
-            catch (Exception ex) { Report(progress, $"首页廓形通知失败：{ex.Message}"); }
             pendingRepresentativePoints.Clear();
             pendingLeftDropProfile = null;
             pendingRightDropProfile = null;
             nextDeviceIndex = 0;
-            Report(progress, $"第 {sampleCount} 组测量计算完成。");
+            skipCurrentSample = false;
             stageProgress?.Report(MeasurementWorkflowStage.Capturing);
         }
 
         if (nextDeviceIndex != 0)
         {
-            if (postGrindingInspection)
-                throw new InvalidOperationException($"第 {sampleCount + 1} 组缺少另一侧复测数据，无法完成评价。");
-            Report(progress, "检测到未完成的半组测量数据，已忽略该半组。");
+            Report(progress, $"提示：第 {sampleCount + skippedSampleCount + 1} 组缺少另一侧测量数据，已跳过。");
+            skippedSampleCount++;
         }
 
         if (sampleCount == 0)
         {
-            throw new InvalidOperationException("测量运行已结束，但未采集到任何单次测量结果。");
+            Report(progress, "提示：测量运行已结束，没有可用的完整测量结果。");
         }
 
-        if (postGrindingInspection)
+        if (postGrindingInspection || sampleCount == 0)
         {
-            if (inspectionDataError != null) throw new InvalidOperationException(inspectionDataError);
             plcClient.Disconnect();
             return new MeasurementGrindingWorkflowResult(sampleCount, Array.Empty<MeasurementGrindingTimesResult>(),
-                null, representativeProfiles);
+                null, representativeProfiles) { SkippedSampleCount = skippedSampleCount };
         }
-
-        IReadOnlyList<MeasurementGrindingTimesResult> summaryResults = CalculateSummaryResults(
-            depthAccumulatorMap,
-            sampleCount,
-            angles,
-            maximumLeftDropProfile,
-            maximumRightDropProfile);
 
         MaximumDropProfileResult? globalMaximumDropProfile = ResolveGlobalMaximumDropProfile(
             maximumLeftDropProfile,
             maximumRightDropProfile);
 
-        Report(progress, $"打磨深度汇总完成，共得到 {summaryResults.Count.ToString(CultureInfo.InvariantCulture)} 个角度。");
+        IReadOnlyList<MeasurementGrindingTimesResult> summaryResults;
+        try
+        {
+            summaryResults = CalculateSummaryResults(
+                depthAccumulatorMap, sampleCount, angles, maximumLeftDropProfile, maximumRightDropProfile);
+            Report(progress, $"打磨深度汇总完成，共得到 {summaryResults.Count.ToString(CultureInfo.InvariantCulture)} 个角度。");
+        }
+        catch (InvalidOperationException ex)
+        {
+            Report(progress, $"提示：无法汇总打磨深度：{ex.Message}");
+            summaryResults = Array.Empty<MeasurementGrindingTimesResult>();
+        }
+
         plcClient.Disconnect();
         return new MeasurementGrindingWorkflowResult(
             sampleCount,
             summaryResults,
             globalMaximumDropProfile,
-            representativeProfiles);
+            representativeProfiles) { SkippedSampleCount = skippedSampleCount };
     }
 
     private static Dictionary<int, DepthAccumulator> CreateDepthAccumulatorMap(IReadOnlyList<int> angles)

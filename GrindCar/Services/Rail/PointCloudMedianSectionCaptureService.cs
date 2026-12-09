@@ -211,6 +211,22 @@ public sealed class PointCloudMedianSectionCaptureService : IPointCloudMedianSec
             csvMaximumDropProfile);
     }
 
+    internal static PointCloudMedianSectionCaptureResult CaptureMeasurementProfile(
+        string serialNumber,
+        PointCloudDeviceSide side,
+        PointCloudCaptureSettings captureSettings,
+        MeasurementPointCloudArchiveContext archiveContext,
+        Func<bool> isMeasurementEnded,
+        int pollIntervalMs)
+    {
+        IReadOnlyList<PointCloudPoint3D> points = new PointCloudExportService().CapturePointCloudPoints(
+            serialNumber, captureSettings, isMeasurementEnded, pollIntervalMs);
+        MeasurementPointCloudArchiveService.QueueArchive(archiveContext, points);
+        PointCloudProfileAnalysisResult result = new PointCloudProfileAnalysisService().AnalyzePoints(
+            points, side, archiveContext.SampleIndex);
+        return new PointCloudMedianSectionCaptureResult(string.Empty, result.ExtractionResult, result.MaximumDropProfile);
+    }
+
     /// <summary>
     /// 根据当前时间生成唯一的 CSV 输出路径。
     /// </summary>

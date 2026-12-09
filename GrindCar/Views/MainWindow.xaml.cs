@@ -243,7 +243,10 @@ public partial class MainWindow : Window
                 window.SetCurrentValue(IsEnabledProperty, false);
             if (offline) Measurement.Activity.Begin(offline: true);
             MeasurementGrindingWorkflowResult result = await calculateAsync();
-            await ProcessGrindingResultAsync(owner, result);
+            if (result.Results.Count > 0)
+            {
+                await ProcessGrindingResultAsync(owner, result);
+            }
         }
         catch (Exception ex)
         {

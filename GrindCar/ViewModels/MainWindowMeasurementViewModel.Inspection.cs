@@ -27,8 +27,18 @@ public partial class MainWindowMeasurementViewModel
         {
             MeasurementGrindingWorkflowResult capture = await CaptureProfilesAsync(true);
             var results = capture.RepresentativeProfiles.Select(profile => GrindingQualityService.Evaluate(profile, tolerance)).ToArray();
-            if (results.Length == 0 || results.Length != capture.SampleCount)
+            if (results.Length != capture.SampleCount)
                 throw new InvalidOperationException("本次复测缺少完整的代表廓形。");
+
+            if (results.Length == 0)
+            {
+                InspectionSummary = "提示：复测已结束，无可评价的完整廓形。";
+                if (capture.SkippedSampleCount > 0)
+                    InspectionSummary += $"已跳过 {capture.SkippedSampleCount} 组。";
+                StatusMessage = InspectionSummary;
+                Activity.CompleteMeasurement("复测已结束，无可评价廓形");
+                return;
+            }
 
             int failed = results.Count(result => result.OutsideCount > 0);
             double batchScore = results.Min(result => result.Score);
@@ -36,7 +46,9 @@ public partial class MainWindowMeasurementViewModel
                 .Select(result => result.SampleIndex));
             InspectionResults = results;
             InspectionSummary = $"最低分：第 {lowestGroups} 组 · " +
-                $"{(failed == 0 ? "合格" : "超差")} · {profileName} · 允许偏差 ±{tolerance} mm · 共 {results.Length} 组，{failed} 组超差";
+                $"{(failed == 0 ? "有效组均合格" : "有效组有超差")} · {profileName} · 允许偏差 ±{tolerance} mm · 有效 {results.Length} 组，{failed} 组超差";
+            if (capture.SkippedSampleCount > 0)
+                InspectionSummary += $"，跳过 {capture.SkippedSampleCount} 组";
             StatusMessage = $"磨后廓形评价：{InspectionSummary}";
             Activity.CompleteInspection();
         }

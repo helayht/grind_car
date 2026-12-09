@@ -69,8 +69,6 @@ public class MeasurementParameterServiceTests
     public async Task RunMeasurementWorkflowAsync_CompleteGroup_SnapshotsExcludeTrailingHalfGroup(bool trailingHalfGroup)
     {
         var plcClient = new FakePlcClient(
-            positionCompletedValues: trailingHalfGroup
-                ? new[] { false, false, false, false, false, true } : new[] { false, false, false, true },
             captureTriggerValues: trailingHalfGroup
                 ? new[] { true, false, true, false, true } : new[] { true, false, true });
         var devices = new[]
@@ -121,7 +119,6 @@ public class MeasurementParameterServiceTests
         Assert.Equal(trailingHalfGroup ? 3 : 2,
             plcClient.CountWrites(MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress, true));
         plcClient = new FakePlcClient(
-            positionCompletedValues: new[] { false, false, false, true },
             captureTriggerValues: new[] { true, false, true });
         var messages = new List<string>();
         MeasurementGrindingWorkflowResult completed = await service.RunMeasurementWorkflowAsync("127.0.0.1", 502,
@@ -132,10 +129,44 @@ public class MeasurementParameterServiceTests
     }
 
     [Fact]
+    public async Task RunMeasurementWorkflowAsync_WaitsForEachM61AndResetBeforeFinishingOnM65()
+    {
+        var plc = new FakePlcClient(
+            captureTriggerValues: new[] { true, false, true, false, true, false },
+            profileEndValues: new[] { false, true, true, false, false, true, false })
+        {
+            StartupIdleReads = 1
+        };
+        var devices = new[]
+        {
+            new ConfiguredPointCloudDevice("L", PointCloudDeviceSide.Left),
+            new ConfiguredPointCloudDevice("R", PointCloudDeviceSide.Right)
+        };
+        var captures = new List<(string SerialNumber, int AcknowledgedDevices)>();
+        ushort completionAddress = MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress;
+        var service = new MeasurementParameterService((_, _) => plc, () => devices,
+            () => new PointCloudCaptureSettings(1, 10),
+            (device, _, _) =>
+            {
+                captures.Add((device.SerialNumber, plc.CountWrites(completionAddress, true)));
+                return new[] { new RailProfilePoint(1, 1) };
+            },
+            (angles, points) => new GrindDepthCalculationResult(
+                angles.Select(angle => new GrindDepthResult(angle, 0.1)).ToArray(), points));
+
+        int acknowledgedAtWorkflowEnd = -1;
+        MeasurementGrindingWorkflowResult result = await service.RunMeasurementWorkflowAsync("127.0.0.1", 502,
+            measurementEnded: () => acknowledgedAtWorkflowEnd = plc.CountWrites(completionAddress, true));
+
+        Assert.Equal(new[] { ("L", 0), ("R", 1) }, captures);
+        Assert.Equal(2, acknowledgedAtWorkflowEnd);
+        Assert.Equal(1, result.SampleCount);
+    }
+
+    [Fact]
     public async Task RunMeasurementWorkflowAsync_M60StaysTrue_OnlyCapturesOnce()
     {
         var plcClient = new FakePlcClient(
-            positionCompletedValues: new[] { false, false, true },
             captureTriggerValues: new[] { true, true });
         var devices = new[]
         {
@@ -157,19 +188,18 @@ public class MeasurementParameterServiceTests
                     angles.Select(angle => new GrindDepthResult(angle, 0.1)).ToArray(),
                     representativePoints));
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => service.RunMeasurementWorkflowAsync("127.0.0.1", 502));
-
-        Assert.Contains("未采集到任何单次测量结果", exception.Message);
+        MeasurementGrindingWorkflowResult result = await service.RunMeasurementWorkflowAsync("127.0.0.1", 502);
+        Assert.Equal(0, result.SampleCount);
+        Assert.Equal(1, result.SkippedSampleCount);
+        Assert.Empty(result.Results);
         Assert.Equal(1, captureCount);
         Assert.Equal(1, plcClient.CountWrites(MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress, true));
     }
 
     [Fact]
-    public async Task RunMeasurementWorkflowAsync_M61AfterOneDevice_ThrowsIncompleteSampleError()
+    public async Task RunMeasurementWorkflowAsync_M65StopsAfterOneDevice_ReportsIncompleteSample()
     {
         var plcClient = new FakePlcClient(
-            positionCompletedValues: new[] { false, true },
             captureTriggerValues: new[] { true });
         var devices = new[]
         {
@@ -186,18 +216,69 @@ public class MeasurementParameterServiceTests
                     angles.Select(angle => new GrindDepthResult(angle, 0.1)).ToArray(),
                     representativePoints));
 
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => service.RunMeasurementWorkflowAsync("127.0.0.1", 502));
-
-        Assert.Contains("未采集到任何单次测量结果", exception.Message);
+        var messages = new List<string>();
+        MeasurementGrindingWorkflowResult result = await service.RunMeasurementWorkflowAsync(
+            "127.0.0.1", 502, new ImmediateProgress<string>(messages.Add));
+        Assert.Equal(0, result.SampleCount);
+        Assert.Equal(1, result.SkippedSampleCount);
+        Assert.Empty(result.Results);
+        Assert.Contains(messages, message => message.Contains("缺少另一侧测量数据"));
         Assert.Equal(1, plcClient.CountWrites(MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress, true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunMeasurementWorkflowAsync_FirstGroupInvalid_ContinuesWithNextGroup(bool postGrindingInspection)
+    {
+        var plc = new FakePlcClient(
+            new[] { true, false, true, false, true, false, true });
+        var devices = new[]
+        {
+            new ConfiguredPointCloudDevice("L", PointCloudDeviceSide.Left),
+            new ConfiguredPointCloudDevice("R", PointCloudDeviceSide.Right)
+        };
+        var snapshots = new List<MeasurementRepresentativeProfile>();
+        var messages = new List<string>();
+        var service = new MeasurementParameterService((_, _) => plc, () => devices,
+            () => new PointCloudCaptureSettings(1, 10),
+            (device, _, archive) =>
+            {
+                if (archive!.SampleIndex == 1)
+                {
+                    if (device.Side == PointCloudDeviceSide.Right)
+                        throw new RepresentativeProfileExtractionException("点云有效点不足。");
+
+                    return new[] { new RailProfilePoint(3, 20) };
+                }
+
+                return new[] { new RailProfilePoint(0, 1), new RailProfilePoint(1, 1) };
+            },
+            (angles, points) => new GrindDepthCalculationResult(
+                angles.Select(angle => new GrindDepthResult(angle, 0.1)).ToArray(), points));
+
+        MeasurementGrindingWorkflowResult result = await service.RunMeasurementWorkflowAsync(
+            "127.0.0.1", 502, new ImmediateProgress<string>(messages.Add),
+            profileProgress: new ImmediateProgress<MeasurementRepresentativeProfile>(snapshots.Add),
+            postGrindingInspection: postGrindingInspection);
+
+        Assert.Equal(1, result.SampleCount);
+        Assert.Equal(1, result.SkippedSampleCount);
+        MeasurementRepresentativeProfile profile = Assert.Single(result.RepresentativeProfiles);
+        Assert.Same(profile, Assert.Single(snapshots));
+        Assert.Equal(2, profile.SampleIndex);
+        Assert.Equal(4, profile.Points.Count);
+        Assert.DoesNotContain(profile.Points, point => point.X == 3);
+        Assert.Contains(messages, message => message.Contains("第 1 组 Right") && message.Contains("有效点不足"));
+        Assert.Equal(postGrindingInspection ? 0 : MotorParameterDefinitions.MeasurementGrindingAngles.Count, result.Results.Count);
+        Assert.Equal(4, plc.CountWrites(MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress, true));
+        Assert.True(plc.DisconnectCalled);
     }
 
     [Fact]
     public async Task RunMeasurementWorkflowAsync_TwoM60Triggers_PassesArchiveContexts()
     {
         var plcClient = new FakePlcClient(
-            positionCompletedValues: new[] { false, false, false, true },
             captureTriggerValues: new[] { true, false, true });
         var devices = new[]
         {
@@ -241,10 +322,6 @@ public class MeasurementParameterServiceTests
     public async Task RunMeasurementWorkflowAsync_KeepsRegularAverageAndGlobalMaximumDrop()
     {
         var plcClient = new FakePlcClient(
-            positionCompletedValues: new[]
-            {
-                false, false, false, false, false, false, false, true
-            },
             captureTriggerValues: new[]
             {
                 true, false, true, false, true, false, true
@@ -331,7 +408,6 @@ public class MeasurementParameterServiceTests
     public async Task RunMeasurementWorkflowAsync_NoDropProfiles_CompletesWithZeroDefectDepth()
     {
         var plcClient = new FakePlcClient(
-            positionCompletedValues: new[] { false, false, false, true },
             captureTriggerValues: new[] { true, false, true });
         var devices = new[]
         {
@@ -380,7 +456,7 @@ public class MeasurementParameterServiceTests
     public async Task RunMeasurementWorkflowAsync_PostGrindingInspection_EvaluatesFreshPairedProfiles(
         double deviation, bool missingRight, int expectedOutside)
     {
-        var plc = new FakePlcClient(new[] { false, false, false, true }, new[] { true, false, true });
+        var plc = new FakePlcClient(new[] { true, false, true });
         var devices = new[]
         {
             new ConfiguredPointCloudDevice("L", PointCloudDeviceSide.Left),
@@ -394,16 +470,19 @@ public class MeasurementParameterServiceTests
                     new RailProfilePoint(1, RailSurfaceService.RailSurfaceFun(1)), new RailProfilePoint(90, 0) },
             (_, _) => throw new InvalidOperationException("复测不应计算计划打磨深度"));
 
-        Task<MeasurementGrindingWorkflowResult> capture = service.RunMeasurementWorkflowAsync("localhost", 502, postGrindingInspection: true);
+        var messages = new List<string>();
+        MeasurementGrindingWorkflowResult result = await service.RunMeasurementWorkflowAsync(
+            "localhost", 502, new ImmediateProgress<string>(messages.Add), postGrindingInspection: true);
+        Assert.Empty(result.Results);
         if (missingRight)
         {
-            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() => capture);
-            Assert.Contains("有效点不足", error.Message);
+            Assert.Equal(0, result.SampleCount);
+            Assert.Equal(1, result.SkippedSampleCount);
+            Assert.Empty(result.RepresentativeProfiles);
+            Assert.Contains(messages, message => message.Contains("有效点不足"));
         }
         else
         {
-            MeasurementGrindingWorkflowResult result = await capture;
-            Assert.Empty(result.Results);
             GrindingQualityResult row = GrindingQualityService.Evaluate(Assert.Single(result.RepresentativeProfiles), 0.25);
             Assert.Equal(4, row.ValidCount);
             Assert.Equal(6, row.TotalCount);
@@ -435,28 +514,28 @@ public class MeasurementParameterServiceTests
         Assert.Equal((ushort)8252, MotorParameterDefinitions.MeasurementProfileCaptureStartAddress);
         Assert.Equal((ushort)8253, MotorParameterDefinitions.MeasurementPositionCompletedAddress);
         Assert.Equal((ushort)8254, MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress);
+        Assert.Equal((ushort)8257, MotorParameterDefinitions.MeasurementRunningAddress);
     }
 
     private sealed class FakePlcClient : IPlcClient
     {
-        private readonly Queue<bool> _positionCompletedValues;
         private readonly Queue<bool> _captureTriggerValues;
+        private readonly Queue<bool>? _profileEndValues;
+        private bool _profileEnded;
+        private bool _measurementStarted;
+        private bool _runningReported;
 
-        public FakePlcClient()
-            : this(Array.Empty<bool>(), Array.Empty<bool>())
+        public FakePlcClient(IEnumerable<bool>? captureTriggerValues = null, IEnumerable<bool>? profileEndValues = null)
         {
-        }
-
-        public FakePlcClient(IEnumerable<bool> positionCompletedValues, IEnumerable<bool> captureTriggerValues)
-        {
-            _positionCompletedValues = new Queue<bool>(positionCompletedValues);
-            _captureTriggerValues = new Queue<bool>(captureTriggerValues);
+            _captureTriggerValues = new Queue<bool>(captureTriggerValues ?? Array.Empty<bool>());
+            _profileEndValues = profileEndValues == null ? null : new Queue<bool>(profileEndValues);
         }
 
         public bool IsConnected => ConnectCalled;
 
         public bool ConnectCalled { get; private set; }
         public bool GrindingRunning { get; init; }
+        public int StartupIdleReads { get; set; }
 
         public bool DisconnectCalled { get; private set; }
 
@@ -483,15 +562,31 @@ public class MeasurementParameterServiceTests
         public bool ReadSingleCoil(ushort coilAddress)
         {
             if (coilAddress == MotorParameterDefinitions.GrindingRunningAddress) return GrindingRunning;
-            if (coilAddress == MotorParameterDefinitions.MeasurementRunningAddress) return false;
+            if (coilAddress == MotorParameterDefinitions.MeasurementRunningAddress)
+            {
+                if (!_measurementStarted) return false;
+                if (StartupIdleReads > 0)
+                {
+                    StartupIdleReads--;
+                    return false;
+                }
+
+                if (_runningReported) return _captureTriggerValues.Count > 0;
+                _runningReported = true;
+                return true;
+            }
+
             if (coilAddress == MotorParameterDefinitions.MeasurementPositionCompletedAddress)
             {
-                return _positionCompletedValues.Count > 0 && _positionCompletedValues.Dequeue();
+                if (_profileEndValues != null) _profileEnded = _profileEndValues.Dequeue();
+                return _profileEnded;
             }
 
             if (coilAddress == MotorParameterDefinitions.MeasurementProfileCaptureStartAddress)
             {
-                return _captureTriggerValues.Count > 0 && _captureTriggerValues.Dequeue();
+                bool trigger = _captureTriggerValues.Count > 0 && _captureTriggerValues.Dequeue();
+                if (_profileEndValues == null) _profileEnded = trigger;
+                return trigger;
             }
 
             throw new NotSupportedException();
@@ -509,6 +604,16 @@ public class MeasurementParameterServiceTests
 
         public Task WriteSingleCoilAsync(ushort coilAddress, bool value)
         {
+            if (coilAddress == MotorParameterDefinitions.MeasurementMotionStartAddress)
+            {
+                _measurementStarted = value;
+            }
+
+            if (coilAddress == MotorParameterDefinitions.MeasurementCurrentProfileCompletedAddress)
+            {
+                Assert.True(_profileEnded);
+            }
+
             WrittenCoilValues.Add((coilAddress, value));
             return Task.CompletedTask;
         }

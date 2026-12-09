@@ -113,7 +113,8 @@ public sealed class DashboardProfileViewModel : INotifyPropertyChanged
     {
         if (runId != _runId) return;
         _accepting = false;
-        _stateText = failed ? "测量中断" : "测量结束，保留最后有效组";
+        _stateText = failed ? "测量中断" :
+            SampleIndex.HasValue ? "测量结束，保留最后有效组" : "测量结束，暂无有效廓形";
         Notify();
     });
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using GrindCar.Models.PointCloud;
 using GrindCar.Services.Rail.Processing;
 
@@ -165,6 +166,15 @@ public sealed class PointCloudExportService
         string serialNumber,
         PointCloudCaptureSettings captureSettings)
     {
+        return CapturePointCloudPoints(serialNumber, captureSettings, null, 0);
+    }
+
+    internal IReadOnlyList<PointCloudPoint3D> CapturePointCloudPoints(
+        string serialNumber,
+        PointCloudCaptureSettings captureSettings,
+        Func<bool>? isMeasurementEnded,
+        int pollIntervalMs)
+    {
         if (string.IsNullOrWhiteSpace(serialNumber))
         {
             throw new PointCloudSdkException("未选择设备序列号。");
@@ -198,6 +208,33 @@ public sealed class PointCloudExportService
 
                 EnsureSuccess(Mv3dLpSDK.MV3D_LP_StartMeasure(deviceHandle), "启动测量失败。");
                 measurementStarted = true;
+
+                if (isMeasurementEnded != null)
+                {
+                    IReadOnlyList<PointCloudPoint3D>? points = null;
+                    while (!isMeasurementEnded())
+                    {
+                        if (points != null)
+                        {
+                            Thread.Sleep(pollIntervalMs);
+                            continue;
+                        }
+
+                        int status = Mv3dLpSDK.MV3D_LP_GetImage(deviceHandle, depthImage, (uint)pollIntervalMs);
+                        if (status == Mv3dLpSDK.MV3D_LP_E_NODATA)
+                        {
+                            continue;
+                        }
+
+                        EnsureSuccess(status, "获取深度图数据失败。");
+                        MapDepthImageToPointCloud(depthImage, pointCloudImage);
+                        points = DecodePointCloudImage(pointCloudImage);
+                    }
+
+                    EnsureSuccess(Mv3dLpSDK.MV3D_LP_StopMeasure(deviceHandle), "停止测量失败。");
+                    measurementStarted = false;
+                    return points ?? Array.Empty<PointCloudPoint3D>();
+                }
 
                 EnsureSuccess(Mv3dLpSDK.MV3D_LP_GetImage(deviceHandle, depthImage, DefaultGetImageTimeoutMs), "获取深度图数据失败。");
                 MapDepthImageToPointCloud(depthImage, pointCloudImage);
@@ -544,6 +581,10 @@ public sealed class PointCloudExportService
             return action();
         }
         catch (PointCloudSdkException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             throw;
         }

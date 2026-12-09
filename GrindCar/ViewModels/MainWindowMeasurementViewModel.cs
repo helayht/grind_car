@@ -350,9 +350,20 @@ public partial class MainWindowMeasurementViewModel : INotifyPropertyChanged, ID
                     profileProgress: Profile.CreateProgress(profileRun),
                     postGrindingInspection: postGrindingInspection).ConfigureAwait(true);
 
-            StatusMessage = postGrindingInspection
-                ? $"复测采集完成，共 {result.SampleCount} 组。"
-                : $"测量流程完成：累计 {result.SampleCount.ToString(CultureInfo.CurrentCulture)} 次测量，已生成 {result.Results.Count.ToString(CultureInfo.CurrentCulture)} 个角度的打磨深度。";
+            string skipped = result.SkippedSampleCount > 0 ? $"，跳过 {result.SkippedSampleCount} 组" : string.Empty;
+            if (postGrindingInspection)
+            {
+                StatusMessage = $"复测采集结束，有效 {result.SampleCount} 组{skipped}。";
+            }
+            else if (result.Results.Count == 0)
+            {
+                StatusMessage = $"提示：测量已结束，有效 {result.SampleCount} 组{skipped}，无可写入 PLC 的打磨次数。";
+                Activity.CompleteMeasurement("测量已结束，无打磨次数");
+            }
+            else
+            {
+                StatusMessage = $"测量已结束，有效 {result.SampleCount} 组{skipped}，已生成 {result.Results.Count} 个角度的打磨深度。";
+            }
             Profile.End(profileRun, failed: false);
             return result;
         }
